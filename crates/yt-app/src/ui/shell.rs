@@ -175,8 +175,11 @@ pub fn build(_props: &Value) -> gtk::Widget {
         shell.watch.set(watch);
         // Only the video fills the screen: another page leaves fullscreen
         // (going back from a fullscreen video, say).
-        if !watch && shell.fullscreen.get() {
-            crate::app::app().set_fullscreen(false);
+        if !watch
+            && shell.fullscreen.get()
+            && let Some(app) = crate::app::try_app()
+        {
+            app.set_fullscreen(false);
         }
         if let Some(drawer) = shell.drawer() {
             drawer.set_show_sidebar(false);
@@ -230,17 +233,19 @@ pub fn close_drawer() -> bool {
 }
 
 fn announce(shell: &Shell) {
-    app().ext.events.emit(
-        "sidebar.toggled",
-        &json!({
-            "mini": docked(shell) && !shell.full.get(),
-            "drawer": shell.drawer().is_some_and(|d| d.shows_sidebar()),
-        }),
-    );
+    if let Some(app) = crate::app::try_app() {
+        app.ext.events.emit(
+            "sidebar.toggled",
+            &json!({
+                "mini": docked(shell) && !shell.full.get(),
+                "drawer": shell.drawer().is_some_and(|d| d.shows_sidebar()),
+            }),
+        );
+    }
 }
 
 fn find() -> Option<Rc<Shell>> {
-    let window = app().window()?;
+    let window = crate::app::try_app()?.window()?;
     let root = super::find_widget(window.upcast_ref(), "shell")?;
     attached::<Shell>(&root)
 }
@@ -267,8 +272,10 @@ fn layout(shell: &Shell) {
         (false, false) => "medium",
         (false, true) => "narrow",
     };
-    app().ext.events.emit(
-        "shell.layout",
-        &json!({ "size": size, "docked": docked, "mini": docked && !shell.full.get() }),
-    );
+    if let Some(app) = crate::app::try_app() {
+        app.ext.events.emit(
+            "shell.layout",
+            &json!({ "size": size, "docked": docked, "mini": docked && !shell.full.get() }),
+        );
+    }
 }

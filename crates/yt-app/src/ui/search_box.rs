@@ -83,6 +83,7 @@ pub fn build(_props: &Value) -> gtk::Widget {
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list.add_css_class("search-suggestions");
+    list.set_hexpand(false);
     // Not autohide: it must not take the keyboard from the field.
     let popover = gtk::Popover::builder()
         .child(&list)
@@ -94,7 +95,7 @@ pub fn build(_props: &Value) -> gtk::Widget {
         .build();
     popover.add_css_class("search-popover");
     popover.set_parent(&field);
-    popover.set_offset(0, 4);
+    popover.set_offset(0, 6);
     let attached = popover.clone();
     field.connect_destroy(move |_| attached.unparent());
 
@@ -271,6 +272,12 @@ fn connect(this: &Rc<SearchBox>, root: &gtk::Box, button: &gtk::Button) {
         if let Some(text) = text {
             set_text(&this, text);
         }
+        this.popover.popdown();
+        if has_focus(&this)
+            && let Some(window) = this.entry.root().and_downcast::<gtk::Window>()
+        {
+            GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        }
     });
 }
 
@@ -426,8 +433,13 @@ fn refresh(this: &Rc<SearchBox>) {
     if rows.is_empty() || !has_focus(this) {
         this.popover.popdown();
     } else {
-        this.popover.set_size_request(this.field.width(), -1);
+        let w = this.field.width().max(280);
+        let h = this.field.height().max(40);
+        this.list.set_size_request(w, -1);
+        this.popover
+            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(0, h, 1, 1)));
         this.popover.popup();
+        this.popover.present();
     }
 }
 

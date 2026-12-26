@@ -1,6 +1,6 @@
 //! The seek bar: played, buffered and remaining time, split into the video's
-//! chapters, scrubbed by clicking or dragging. While dragging it seeks to keyframes, which mpv does almost
-//! instantly, and seeks exactly when released.
+//! chapters, scrubbed by clicking or dragging. During a drag, keyframe
+//! previews are rate-limited. Releasing the pointer seeks to the exact time.
 //!
 //! Plugins mark parts of the video on it ([`set_ranges`]: SponsorBlock's
 //! segments, say), in their own colors, over the played part; a range too
@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -15,6 +16,23 @@ use gtk::{glib, graphene, gsk};
 
 type SeekCallback = Box<dyn Fn(f64, bool)>;
 type HoverCallback = Box<dyn Fn(Option<(f64, f64)>)>;
+
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(80);
+
+fn allow_seek(last_preview: &Cell<Option<Instant>>, exact: bool, now: Instant) -> bool {
+    if exact {
+        last_preview.set(None);
+        return true;
+    }
+    if last_preview
+        .get()
+        .is_some_and(|last| now - last < PREVIEW_INTERVAL)
+    {
+        return false;
+    }
+    last_preview.set(Some(now));
+    true
+}
 
 mod imp {
     use super::*;
@@ -29,6 +47,7 @@ mod imp {
         pub chapters: RefCell<Vec<f64>>,
         pub ranges: RefCell<Vec<super::Range>>,
         pub drag_start: Cell<Option<f64>>,
+        pub last_preview_seek: Cell<Option<Instant>>,
         pub on_seek: RefCell<Vec<SeekCallback>>,
         pub on_hover: RefCell<Vec<HoverCallback>>,
     }
@@ -271,6 +290,9 @@ impl SeekBar {
         let time = self.time_at(x);
         imp.position.set(time);
         self.queue_draw();
+        if !allow_seek(&imp.last_preview_seek, exact, Instant::now()) {
+            return;
+        }
         for f in imp.on_seek.borrow().iter() {
             f(time, exact);
         }
@@ -295,7 +317,7 @@ impl SeekBar {
             self,
             move |_, x, _| {
                 bar.imp().drag_start.set(Some(x));
-                bar.seek_to(x, false);
+                bar.imp().last_preview_seek.set(None);
             }
         ));
         drag.connect_drag_update(glib::clone!(
@@ -335,5 +357,22 @@ impl SeekBar {
             }
         ));
         self.add_controller(motion);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubbing_limits_previews_and_always_seeks_on_release() {
+        let start = Instant::now();
+        let last = Cell::new(None);
+        assert!(allow_seek(&last, false, start));
+        assert!(!allow_seek(&last, false, start + Duration::from_millis(5)));
+        let next = start + PREVIEW_INTERVAL;
+        assert!(allow_seek(&last, false, next));
+        assert!(allow_seek(&last, true, next + Duration::from_millis(1)));
+        assert_eq!(last.get(), None);
     }
 }

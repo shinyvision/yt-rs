@@ -83,6 +83,20 @@ pub fn clear_failure() {
     FAILURE.lock().unwrap().take();
 }
 
+/// Drops cached streams and HTTP client references during shutdown so no
+/// `Arc<Resolver>` or TLS state outlives the runtime.
+pub fn clear() {
+    if let Ok(mut reg) = REGISTERED.lock() {
+        reg.take();
+    }
+    if let Ok(mut http) = HTTP.lock() {
+        http.take();
+    }
+    if let Ok(mut failure) = FAILURE.lock() {
+        failure.take();
+    }
+}
+
 enum Reader {
     Chunked(ChunkedReader),
     Live(LiveReader),

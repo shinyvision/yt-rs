@@ -13,7 +13,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, graphene};
 
 use super::aspect::AspectBin;
-use crate::app::app;
+use crate::app::try_app;
 
 /// How often the glow follows the picture.
 const EVERY: Duration = Duration::from_secs(2);
@@ -34,11 +34,14 @@ pub fn follow(frame: &AspectBin, slot: &'static str) {
         let Some(frame) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
+        let Some(app) = try_app() else {
+            return glib::ControlFlow::Break;
+        };
         // Paused, the picture stays: so does the glow.
-        if frame.has_backdrop() && app().player.state().paused && app().settings.get().ambient {
+        if frame.has_backdrop() && app.player.state().paused && app.settings.get().ambient {
             return glib::ControlFlow::Continue;
         }
-        let glow = app()
+        let glow = app
             .settings
             .get()
             .ambient
@@ -54,10 +57,11 @@ pub fn follow(frame: &AspectBin, slot: &'static str) {
 /// The frame on screen, if the video plays in `slot` (not paused there
 /// since the last update: the glow would be the same).
 fn here(slot: &str) -> Option<gdk::Texture> {
+    let app = try_app()?;
     if super::player_dock::current().as_deref() != Some(slot) {
         return None;
     }
-    app().player.state().video_id?;
+    app.player.state().video_id?;
     let player = super::player_dock::player();
     super::find_widget(&player, "video")
         .and_downcast::<super::video::VideoView>()?
@@ -68,10 +72,17 @@ fn here(slot: &str) -> Option<gdk::Texture> {
 /// to the player's shape and blurred into clear margins.
 fn glow(widget: &AspectBin, frame: &gdk::Texture) -> Option<gdk::Texture> {
     let renderer = widget.native()?.renderer()?;
+    // Avoid reading back and blurring OpenGL textures on GTK's Windows CPU fallback.
+    #[cfg(windows)]
+    if renderer.is::<gtk::gsk::CairoRenderer>() {
+        return None;
+    }
     let (w, h) = (PICTURE.0 + 2.0 * MARGIN, PICTURE.1 + 2.0 * MARGIN);
     // Where the picture is in the frame: mpv bars it to the widget's shape.
     let (fw, fh) = (frame.width() as f32, frame.height() as f32);
-    let aspect = app().player.video_aspect().unwrap_or(f64::from(fw / fh)) as f32;
+    let aspect = try_app()
+        .and_then(|a| a.player.video_aspect())
+        .unwrap_or(f64::from(fw / fh)) as f32;
     let (pw, ph) = if aspect < fw / fh {
         (fh * aspect, fh)
     } else {

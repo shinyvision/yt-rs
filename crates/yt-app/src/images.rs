@@ -165,6 +165,13 @@ impl Images {
         (self.memory.borrow().len(), self.memory_bytes.get())
     }
 
+    /// Drops cached textures and pending waiters during shutdown.
+    pub fn clear_memory(&self) {
+        self.memory.borrow_mut().clear();
+        self.memory_bytes.set(0);
+        self.loading.borrow_mut().clear();
+    }
+
     fn cached(&self, key: &str) -> Option<gdk::Texture> {
         let tick = self.tick();
         let mut memory = self.memory.borrow_mut();

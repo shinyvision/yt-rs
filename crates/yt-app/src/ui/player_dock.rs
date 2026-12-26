@@ -10,7 +10,7 @@
 //! Each move is announced as `player.docked` with `{ slot }` (`null` when
 //! it shows nowhere).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gtk::glib;
@@ -22,7 +22,7 @@ use crate::app::app;
 
 #[derive(Default)]
 struct Dock {
-    player: OnceCell<gtk::Widget>,
+    player: RefCell<Option<gtk::Widget>>,
     slots: RefCell<HashMap<String, glib::WeakRef<AspectBin>>>,
     /// Where the watch page wants the player: `watch` or `theater`.
     watch_slot: RefCell<String>,
@@ -68,11 +68,22 @@ fn prepare_video() {
 
 /// Frees the video's renderer, which must go before mpv does.
 pub fn shut_down() {
-    let player = DOCK.with(|d| d.player.get().cloned());
-    if let Some(video) = player.as_ref().and_then(|p| super::find_widget(p, "video"))
-        && let Some(video) = video.downcast_ref::<super::video::VideoView>()
-    {
-        video.stop();
+    let player = DOCK.with(|d| {
+        d.slots.borrow_mut().clear();
+        d.current.borrow_mut().take();
+        d.player.borrow_mut().take()
+    });
+    if let Some(p) = player {
+        if let Some(video) = super::find_widget(&p, "video")
+            && let Some(video) = video.downcast_ref::<super::video::VideoView>()
+        {
+            video.stop();
+        }
+        if let Some(old) = p.parent().and_downcast::<AspectBin>() {
+            old.set_child(None::<&gtk::Widget>);
+        } else if p.parent().is_some() {
+            p.unparent();
+        }
     }
 }
 
@@ -80,7 +91,8 @@ pub fn shut_down() {
 pub fn player() -> gtk::Widget {
     DOCK.with(|d| {
         d.player
-            .get_or_init(|| app().ext.components.build("player", &Value::Null))
+            .borrow_mut()
+            .get_or_insert_with(|| app().ext.components.build("player", &Value::Null))
             .clone()
     })
 }
@@ -108,7 +120,9 @@ pub fn current() -> Option<String> {
 /// Puts the player where it belongs now: on the watch page when that is
 /// shown, in the mini player while a video plays elsewhere, nowhere else.
 pub fn update() {
-    let app = app();
+    let Some(app) = crate::app::try_app() else {
+        return;
+    };
     let target = if app.current_page().as_deref() == Some("watch") {
         Some(DOCK.with(|d| d.watch_slot.borrow().clone()))
     } else if app.player.state().video_id.is_some() {
@@ -120,6 +134,9 @@ pub fn update() {
 }
 
 fn place(target: Option<&str>) {
+    let Some(app) = crate::app::try_app() else {
+        return;
+    };
     let (moved, bin) = DOCK.with(|d| {
         let bin = target.and_then(|t| d.slots.borrow().get(t).and_then(glib::WeakRef::upgrade));
         // A place that isn't on screen (yet) can't take it.
@@ -140,8 +157,7 @@ fn place(target: Option<&str>) {
     if let Some(bin) = &bin {
         bin.set_child(Some(&player));
     }
-    app()
-        .ext
+    app.ext
         .events
         .emit("player.docked", &json!({ "slot": current() }));
 }

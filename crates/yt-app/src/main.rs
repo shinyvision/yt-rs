@@ -35,12 +35,27 @@ fn main() -> gtk::glib::ExitCode {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
-    // GTK's OpenGL renderer: starts faster than its Vulkan one, and mpv
-    // draws video with OpenGL, so frames need no conversion. GSK_RENDERER
-    // still wins if set.
     if std::env::var_os("GSK_RENDERER").is_none() {
+        // GTK needs DirectComposition to present GPU-rendered frames on Windows.
+        #[cfg(windows)]
+        {
+            let mut gdk_debug = std::env::var_os("GDK_DEBUG").unwrap_or_default();
+            if !gdk_debug.is_empty() {
+                gdk_debug.push(",");
+            }
+            gdk_debug.push("dcomp");
+            // SAFETY: no other threads exist yet.
+            unsafe {
+                std::env::set_var("GDK_DEBUG", gdk_debug);
+                std::env::set_var("GSK_RENDERER", "vulkan");
+            }
+        }
+        // OpenGL shares mpv's textures directly on the other platforms.
+        #[cfg(not(windows))]
         // SAFETY: no other threads exist yet.
-        unsafe { std::env::set_var("GSK_RENDERER", "gl") };
+        unsafe {
+            std::env::set_var("GSK_RENDERER", "gl");
+        }
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -75,5 +90,8 @@ fn main() -> gtk::glib::ExitCode {
         }
     });
     application.connect_shutdown(|_| app::shutdown());
-    application.run()
+    let exit = application.run();
+    // Idempotent safeguard in case GTK exits without firing shutdown.
+    app::shutdown();
+    exit
 }

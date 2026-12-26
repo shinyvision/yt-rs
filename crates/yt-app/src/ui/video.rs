@@ -26,9 +26,9 @@ use crate::player::render::RenderContext;
 
 type ErrorHandler = Box<dyn Fn(&str)>;
 
-/// Framebuffers in turn: one shown, one GTK may still be done with, one to
-/// draw into.
-const FRAMES: usize = 3;
+/// Framebuffers in turn: enough for GTK4's triple-buffered Vulkan/DirectComposition
+/// swapchain plus the currently shown frame and one to draw into.
+const FRAMES: usize = 5;
 
 struct Frame {
     buffer: Framebuffer,
@@ -43,6 +43,7 @@ struct Output {
     frames: Vec<Frame>,
     /// The latest frame, and its size in device pixels.
     shown: Option<(gdk::Texture, (i32, i32))>,
+    retry_on_release: Arc<AtomicBool>,
     renderer: RenderContext,
 }
 
@@ -63,12 +64,15 @@ impl Output {
         renderer.set_update_callback(move || {
             if !pending.swap(true, Ordering::AcqRel) {
                 let (target, pending) = (target.clone(), pending.clone());
-                glib::MainContext::default().invoke(move || {
+                glib::source::idle_add_full(glib::Priority::HIGH_IDLE, move || {
                     pending.store(false, Ordering::Release);
-                    if let Some(widget) = target.upgrade() {
+                    if let Some(widget) = target.upgrade()
+                        && !widget.imp().failed.get()
+                    {
                         widget.imp().new_frame.set(true);
                         widget.queue_draw();
                     }
+                    glib::ControlFlow::Break
                 });
             }
         });
@@ -77,14 +81,24 @@ impl Output {
             gl,
             frames: Vec::with_capacity(FRAMES),
             shown: None,
+            retry_on_release: Arc::new(AtomicBool::new(false)),
             renderer,
         })
     }
 
     /// Draws the current video frame at `width`×`height` device pixels.
-    fn render(&mut self, (width, height): (i32, i32)) -> Result<gdk::Texture, String> {
+    /// Returns `Ok(None)` when mpv reports no new frame and `force` is false.
+    fn render(
+        &mut self,
+        (width, height): (i32, i32),
+        force: bool,
+        widget: &VideoView,
+    ) -> Result<Option<gdk::Texture>, String> {
         self.context.make_current();
-        self.renderer.update();
+        let flags = self.renderer.update();
+        if !force && (flags & RenderContext::UPDATE_FRAME) == 0 {
+            return Ok(None);
+        }
         let index = match self
             .frames
             .iter()
@@ -98,7 +112,10 @@ impl Output {
                 });
                 self.frames.len() - 1
             }
-            None => return Err("every frame is still on screen".into()),
+            None => {
+                self.retry_on_release.store(true, Ordering::Release);
+                return Err("every frame is still on screen".into());
+            }
         };
         let frame = &mut self.frames[index];
         frame.buffer.resize(&self.gl, width, height)?;
@@ -106,9 +123,11 @@ impl Output {
         let sync = frame.buffer.fence(&self.gl);
         frame.free.store(false, Ordering::Release);
         let free = frame.free.clone();
+        let retry = self.retry_on_release.clone();
+        let target = glib::SendWeakRef::from(widget.downgrade());
         // SAFETY: the texture stays as it is until GTK releases it: only
         // free frames are drawn into.
-        Ok(unsafe {
+        Ok(Some(unsafe {
             gdk::GLTextureBuilder::new()
                 .set_context(Some(&self.context))
                 .set_id(frame.buffer.texture)
@@ -116,8 +135,22 @@ impl Output {
                 .set_height(height)
                 .set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied)
                 .set_sync(Some(sync))
-                .build_with_release_func(move || free.store(true, Ordering::Release))
-        })
+                .build_with_release_func(move || {
+                    free.store(true, Ordering::Release);
+                    if retry.swap(false, Ordering::AcqRel) {
+                        let target = target.clone();
+                        glib::source::idle_add_full(glib::Priority::HIGH_IDLE, move || {
+                            if let Some(widget) = target.upgrade()
+                                && !widget.imp().failed.get()
+                            {
+                                widget.imp().new_frame.set(true);
+                                widget.queue_draw();
+                            }
+                            glib::ControlFlow::Break
+                        });
+                    }
+                })
+        }))
     }
 }
 
@@ -157,8 +190,7 @@ mod imp {
 
     impl ObjectImpl for VideoView {
         fn dispose(&self) {
-            self.output.borrow_mut().take();
-            gdk::GLContext::clear_current();
+            self.obj().stop();
         }
     }
 
@@ -204,9 +236,10 @@ impl VideoView {
     /// which aborts otherwise. The video stays black after this.
     pub fn stop(&self) {
         let imp = self.imp();
-        imp.output.borrow_mut().take();
-        gdk::GLContext::clear_current();
         imp.failed.set(true);
+        let output = imp.output.borrow_mut().take();
+        drop(output);
+        gdk::GLContext::clear_current();
     }
 
     /// Sets up OpenGL and mpv's renderer now, rather than when the widget
@@ -249,16 +282,22 @@ impl VideoView {
             return;
         }
         let imp = self.imp();
-        let mut output = imp.output.borrow_mut();
+        let Ok(mut output) = imp.output.try_borrow_mut() else {
+            return;
+        };
         let Some(output) = output.as_mut() else {
             return;
         };
         let new_frame = imp.new_frame.replace(false);
         let resized = output.shown.as_ref().map(|(_, size)| *size) != Some(size);
         if new_frame || resized {
-            match output.render(size) {
-                Ok(texture) => output.shown = Some((texture, size)),
-                Err(e) => tracing::warn!("video: {e}"),
+            match output.render(size, resized, self) {
+                Ok(Some(texture)) => output.shown = Some((texture, size)),
+                Ok(None) => {}
+                Err(e) => {
+                    imp.new_frame.set(true);
+                    tracing::debug!("video: {e}");
+                }
             }
         }
         if let Some((texture, _)) = &output.shown {

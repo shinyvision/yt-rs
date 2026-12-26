@@ -19,8 +19,12 @@ mod ffi {
     pub const PARAM_API_TYPE: c_int = 1;
     pub const PARAM_OPENGL_INIT_PARAMS: c_int = 2;
     pub const PARAM_OPENGL_FBO: c_int = 3;
+    pub const PARAM_BLOCK_FOR_TARGET_TIME: c_int = 5;
     pub const PARAM_WL_DISPLAY: c_int = 9;
+    #[cfg(not(windows))]
     pub const PARAM_ADVANCED_CONTROL: c_int = 10;
+
+    pub const UPDATE_FRAME: u64 = 1;
 
     #[repr(C)]
     pub struct mpv_render_param {
@@ -91,6 +95,9 @@ impl RenderContext {
             get_proc_address: Some(get_proc_address),
             get_proc_address_ctx: (&*loader as *const GlLoader).cast_mut().cast(),
         };
+        // Avoid advanced rendering dispatch on Win32, where graphics calls
+        // can pump window messages while a renderer call is in progress.
+        #[cfg(not(windows))]
         let mut advanced: c_int = 1;
         let mut params = vec![
             ffi::mpv_render_param {
@@ -101,6 +108,7 @@ impl RenderContext {
                 kind: ffi::PARAM_OPENGL_INIT_PARAMS,
                 data: (&raw mut init).cast(),
             },
+            #[cfg(not(windows))]
             ffi::mpv_render_param {
                 kind: ffi::PARAM_ADVANCED_CONTROL,
                 data: (&raw mut advanced).cast(),
@@ -145,10 +153,13 @@ impl RenderContext {
         self.update_callback = Some(boxed);
     }
 
-    /// Must be called after the update callback fired, before rendering.
+    /// Must be called after the update callback fired, before rendering, to
+    /// acknowledge mpv's update state and check `UPDATE_FRAME`.
     pub fn update(&self) -> u64 {
         unsafe { ffi::mpv_render_context_update(self.ctx.as_ptr()) }
     }
+
+    pub const UPDATE_FRAME: u64 = ffi::UPDATE_FRAME;
 
     /// Draws the current frame into framebuffer `fbo` (RGBA, top row
     /// first), which is `width`×`height` pixels.
@@ -159,10 +170,15 @@ impl RenderContext {
             h: height,
             internal_format: RGBA8,
         };
+        let mut block: c_int = 0;
         let mut params = [
             ffi::mpv_render_param {
                 kind: ffi::PARAM_OPENGL_FBO,
                 data: (&raw mut target).cast(),
+            },
+            ffi::mpv_render_param {
+                kind: ffi::PARAM_BLOCK_FOR_TARGET_TIME,
+                data: (&raw mut block).cast(),
             },
             ffi::mpv_render_param {
                 kind: ffi::PARAM_INVALID,

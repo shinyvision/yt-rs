@@ -13,7 +13,7 @@ use serde_json::json;
 use yt_core::innertube::InnerTube;
 use yt_core::tracking::{self, Tracking, WatchSession};
 
-use crate::app::app;
+use crate::app::try_app;
 use crate::player::{Player, PlayerEvent, PlayerState};
 use crate::runtime;
 
@@ -98,7 +98,7 @@ impl WatchTracker {
 
     /// Sends the final report for the current video, if any.
     pub fn finish(&self) {
-        let position = app().player.state().position;
+        let position = try_app().map_or(0.0, |a| a.player.state().position);
         self.with_session(|s, now| s.finish(now, position));
         self.active.borrow_mut().take();
     }
@@ -106,7 +106,13 @@ impl WatchTracker {
     /// Like [`WatchTracker::finish`], but sends the report before returning,
     /// for when the app is quitting and the main loop no longer runs.
     pub fn finish_blocking(&self, timeout: std::time::Duration) {
-        let position = app().player.state().position;
+        let position = try_app().map_or(0.0, |a| a.player.state().position);
+        self.finish_blocking_at(position, timeout);
+    }
+
+    /// Same as [`WatchTracker::finish_blocking`], using an explicit playback
+    /// position so shutdown does not need the global `APP` slot.
+    pub fn finish_blocking_at(&self, position: f64, timeout: std::time::Duration) {
         let now = self.origin.elapsed().as_secs_f64();
         let Some(mut active) = self.active.borrow_mut().take() else {
             return;
@@ -187,15 +193,17 @@ impl WatchTracker {
                 Ok(()) => tracing::debug!(video_id, kind, "reported watch time"),
                 Err(e) => tracing::warn!(video_id, kind, error = %e, "watch-time report failed"),
             }
-            app().ext.events.emit(
-                "watch.reported",
-                &json!({
-                    "video_id": video_id,
-                    "kind": kind,
-                    "ok": result.is_ok(),
-                    "url": url,
-                }),
-            );
+            if let Some(app) = try_app() {
+                app.ext.events.emit(
+                    "watch.reported",
+                    &json!({
+                        "video_id": video_id,
+                        "kind": kind,
+                        "ok": result.is_ok(),
+                        "url": url,
+                    }),
+                );
+            }
         });
     }
 }

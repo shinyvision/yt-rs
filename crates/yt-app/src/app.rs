@@ -33,20 +33,21 @@ pub const APP_ID: &str = "dev.ytrs.YtRs";
 const MAX_HISTORY: usize = 100;
 
 thread_local! {
-    static APP: OnceCell<Rc<App>> = const { OnceCell::new() };
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+    static SHUTTING_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The running app. Panics if called before [`App::start`] or off the main
 /// thread.
 #[yt_export::export(skip = "the app itself (its functions are exported)")]
 pub fn app() -> Rc<App> {
-    APP.with(|a| a.get().expect("the app has not started").clone())
+    try_app().expect("the app has not started")
 }
 
 /// The running app, or `None` before it starts or while it is torn down.
 #[yt_export::export(skip = "the app itself (its functions are exported)")]
 pub fn try_app() -> Option<Rc<App>> {
-    APP.try_with(|a| a.get().cloned()).ok().flatten()
+    APP.try_with(|a| a.borrow().clone()).ok().flatten()
 }
 
 pub struct App {
@@ -156,8 +157,12 @@ impl App {
             nav: RefCell::default(),
             plugins: OnceCell::new(),
         });
-        APP.with(|a| a.set(app.clone()))
-            .map_err(|_| anyhow::anyhow!("the app was started twice"))?;
+        APP.with(|a| {
+            let mut slot = a.borrow_mut();
+            anyhow::ensure!(slot.is_none(), "the app was started twice");
+            *slot = Some(app.clone());
+            Ok(())
+        })?;
         provide_services();
 
         step("app");
@@ -197,11 +202,18 @@ impl App {
         app.navigate("home", Value::Null, false);
         let _ = app.ext.commands.run("auth.restore", Value::Null);
         step("first page");
-        // Once the first frame is up, get the challenge solver ready for the
-        // first click.
-        let streams = app.streams.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
-            streams.warm_up()
+        // Browsing on Windows should keep its memory available until playback
+        // actually needs the resolver.
+        #[cfg(not(windows))]
+        // Warm the stream resolver while browsing. A watch page or an active
+        // player already requests what it needs through the playback path.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1500), || {
+            if let Some(app) = try_app()
+                && app.current_page().as_deref() != Some("watch")
+                && app.player.state().video_id.is_none()
+            {
+                app.streams.warm_up();
+            }
         });
         Ok(())
     }
@@ -210,11 +222,23 @@ impl App {
         let t = std::time::Instant::now();
         let step =
             |name: &str| tracing::debug!(target: "startup", "  window, {name}: {:?}", t.elapsed());
+        let geometry = gtk::gdk::Display::default()
+            .and_then(|d| d.monitors().item(0))
+            .and_downcast::<gtk::gdk::Monitor>()
+            .map(|m| m.geometry());
+        let (default_width, default_height) = geometry
+            .map(|g| {
+                (
+                    (g.width() * 90 / 100).clamp(960, 1440),
+                    (g.height() * 88 / 100).clamp(640, 900),
+                )
+            })
+            .unwrap_or((1280, 780));
         let window = adw::ApplicationWindow::builder()
             .application(&self.gtk)
             .title("yt-rs")
-            .default_width(1440)
-            .default_height(920)
+            .default_width(default_width)
+            .default_height(default_height)
             .build();
         window.add_css_class("yt-window");
         window.set_widget_name("main-window");
@@ -225,14 +249,75 @@ impl App {
         window.set_content(Some(self.toasts.widget()));
         window.add_controller(crate::commands::key_controller());
         window.add_controller(crate::commands::mouse_controller());
+        let unfocus_click = gtk::GestureClick::new();
+        unfocus_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        unfocus_click.set_button(0);
+        unfocus_click.connect_pressed(|gesture, _, x, y| {
+            let Some(window) = gesture.widget().and_downcast::<gtk::Window>() else {
+                return;
+            };
+            let Some(focus) = GtkWindowExt::focus(&window) else {
+                return;
+            };
+            let is_text =
+                focus.is::<gtk::Text>() || focus.is::<gtk::Entry>() || focus.is::<gtk::TextView>();
+            if !is_text {
+                return;
+            }
+            let keep_focus = window.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
+                if w == focus || w.is_ancestor(&focus) || focus.is_ancestor(&w) {
+                    return true;
+                }
+                let mut cur = Some(w);
+                while let Some(node) = cur {
+                    if node.has_css_class("search-box")
+                        || node.is::<gtk::Popover>()
+                        || node.is::<gtk::Entry>()
+                        || node.is::<gtk::TextView>()
+                    {
+                        return true;
+                    }
+                    cur = node.parent();
+                }
+                false
+            });
+            if !keep_focus {
+                GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+            }
+        });
+        window.add_controller(unfocus_click);
         window.connect_fullscreened_notify(|w| {
-            app().ext.events.emit(
-                "window.fullscreen",
-                &json!({ "fullscreen": w.is_fullscreen() }),
-            );
+            if let Some(app) = try_app() {
+                app.ext.events.emit(
+                    "window.fullscreen",
+                    &json!({ "fullscreen": w.is_fullscreen() }),
+                );
+            }
+        });
+        window.connect_close_request(|_| {
+            prepare_shutdown();
+            glib::Propagation::Proceed
         });
         let _ = self.window.set(window.clone());
         window.present();
+        // On Windows, DirectComposition + Vulkan can present the first frame
+        // with a stale pre-DPI clip rect; queue a resize once idle and shortly
+        // after realize so the swapchain matches the realized client area.
+        #[cfg(windows)]
+        {
+            let weak = window.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(w) = weak.upgrade() {
+                    w.queue_resize();
+                }
+            });
+            let weak = window.downgrade();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.queue_resize();
+                }
+            });
+        }
         step("presented");
     }
 
@@ -365,8 +450,10 @@ impl App {
                     if let Some(id) = slot.borrow_mut().take() {
                         host.disconnect(id);
                     }
-                    if let Some(current) = host.visible_child() {
-                        app().drop_hidden_pages(&current);
+                    if let Some(current) = host.visible_child()
+                        && let Some(app) = try_app()
+                    {
+                        app.drop_hidden_pages(&current);
                     }
                 });
             *handler.borrow_mut() = Some(id);
@@ -471,12 +558,13 @@ impl App {
         use crate::player::PlayerEvent as E;
         let last_position = std::cell::Cell::new(0.0f64);
         self.player.connect(move |event, state| {
-            let events = &app().ext.events;
+            let Some(app) = try_app() else { return };
+            let events = &app.ext.events;
             let (name, payload) = match event {
                 E::Loading { video_id } => ("player.loading", json!({ "video_id": video_id })),
                 E::Loaded => (
                     "player.loaded",
-                    json!({ "video_id": state.video_id, "live": app().player.is_live() }),
+                    json!({ "video_id": state.video_id, "live": app.player.is_live() }),
                 ),
                 E::Position(p) => {
                     if (p - last_position.get()).abs() < 0.25
@@ -520,19 +608,41 @@ impl App {
     }
 }
 
+/// Runs while the GTK main loop, window, and GDK GL display are still alive
+/// when the window begins closing.
+pub fn prepare_shutdown() {
+    if let Some(app) = try_app() {
+        app.player.stop();
+        crate::ui::player_dock::shut_down();
+    }
+}
+
 /// Runs when the app quits: sends the last watch-time report, waiting for
-/// it briefly since the main loop has stopped.
+/// it briefly since the main loop has stopped, and releases mpv, GL, image
+/// cache, protocol, and Tokio worker resources cleanly. Strictly idempotent.
 #[yt_export::export(skip = "the app's last step at exit (plugins quit with app.quit)")]
 pub fn shutdown() {
-    let started = APP.with(|a| a.get().cloned());
-    if let Some(app) = started {
+    let already = SHUTTING_DOWN.with(|s| s.replace(true));
+    if already {
+        return;
+    }
+    let app = APP.with(|a| a.borrow_mut().take());
+    if let Some(app) = app {
+        let position = app.player.state().position;
         app.tracker
-            .finish_blocking(std::time::Duration::from_secs(3));
+            .finish_blocking_at(position, std::time::Duration::from_secs(2));
         app.settings.flush();
-        // mpv aborts if its renderer outlives it.
+        app.player.stop();
+        // Free the render context before dropping the app's mpv handle.
         crate::ui::player_dock::shut_down();
+        app.images.clear_memory();
+        crate::player::protocol::clear();
         for window in app.gtk.windows() {
             window.destroy();
         }
+        // Drop app services explicitly so Mpv::drop runs on the main thread
+        // before Tokio worker threads and process DLLs tear down.
+        drop(app);
     }
+    crate::runtime::shutdown();
 }
